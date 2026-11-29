@@ -766,3 +766,46 @@ body {
     display: none;
   }
 }
+
+.chart-wrap {
+  position: relative;
+  width: 100%;
+  height: 220px;
+  margin-top: 10px;
+}
+
+.chart-empty {
+  color: #9bb3a3;
+  font-size: 0.9rem;
+  text-align: center;
+  padding-top: 85px;
+}
+
+/* Fix mobile grid blowout from Chart.js canvas */
+.temp-layout,
+.temp-side,
+.mini-box,
+.chart-box,
+.chart-wrap {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.chart-wrap {
+  position: relative;
+  width: 100%;
+  height: 210px;
+  margin-top: 8px;
+  overflow: hidden;
+}
+
+.chart-wrap canvas {
+  max-width: 100% !important;
+}
+
+@media (max-width: 768px) {
+  .temp-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -214,6 +214,9 @@ def dashboard():
     latest_reading = conn.execute(
         "SELECT * FROM sensor_readings ORDER BY id DESC LIMIT 1"
     ).fetchone()
+    reading_rows = conn.execute(
+        "SELECT recorded_at, temperature FROM sensor_readings ORDER BY id DESC LIMIT 20"
+    ).fetchall()
     active_rows = conn.execute(
         "SELECT slot FROM batches WHERE status = 'active' AND slot IS NOT NULL"
     ).fetchall()
@@ -224,6 +227,10 @@ def dashboard():
 
     temp_min = settings["temp_min"] if settings else 10.0
     temp_max = settings["temp_max"] if settings else 13.0
+
+    recent_readings = list(reversed(reading_rows))
+    chart_labels = [r["recorded_at"].split(" ")[-1] for r in recent_readings]
+    chart_temps = [round(r["temperature"], 1) for r in recent_readings]
 
     if latest_reading:
         temp = f"{latest_reading['temperature']:.1f}"
@@ -260,6 +267,8 @@ def dashboard():
         temp_status=temp_status,
         batches=batch_slots,
         log=log_rows,
+        chart_labels=chart_labels,
+        chart_temps=chart_temps,
     )
 
 
