@@ -2,7 +2,7 @@ import csv
 import io
 from datetime import datetime
 from functools import wraps
-from flask import Flask, render_template, request, Response, redirect, url_for, session
+from flask import Flask, render_template, request, Response, redirect, url_for, session, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
 from database import init_db, get_db
 
@@ -66,7 +66,12 @@ def select_login():
 def login_admin():
     error = None
     if request.method == "POST":
-        identifier = (request.form.get("email") or request.form.get("username") or "").strip().lower()
+        identifier = (
+            request.form.get("email")
+            or request.form.get("username")
+            or request.form.get("identifier")
+            or ""
+        ).strip().lower()
         password = request.form.get("password") or ""
 
         conn = get_db()
@@ -92,18 +97,23 @@ def login_admin():
 def login_user():
     error = None
     if request.method == "POST":
-        email = (request.form.get("email") or request.form.get("username") or "").strip().lower()
+        identifier = (
+            request.form.get("email")
+            or request.form.get("username")
+            or request.form.get("identifier")
+            or ""
+        ).strip().lower()
         password = request.form.get("password") or ""
 
         conn = get_db()
         user = conn.execute(
-            "SELECT * FROM users WHERE LOWER(email) = ? AND role = 'user'",
-            (email,),
+            "SELECT * FROM users WHERE (LOWER(email) = ? OR LOWER(name) = ?) AND role = 'user'",
+            (identifier, identifier),
         ).fetchone()
         conn.close()
 
         if not user or not check_password_hash(user["password_hash"], password):
-            error = "Invalid email or password."
+            error = "Invalid email/username or password."
         elif not user["active"]:
             error = "This account is inactive. Contact the admin."
         else:
@@ -123,7 +133,7 @@ def register():
         name = (request.form.get("name") or request.form.get("username") or "").strip()
         email = (request.form.get("email") or "").strip().lower()
         password = request.form.get("password") or ""
-        confirm = request.form.get("confirm_password")
+        confirm = request.form.get("confirm") or request.form.get("confirm_password")
 
         if not name or not email or not password:
             error = "All fields are required."
@@ -151,6 +161,41 @@ def register():
             conn.close()
 
     return render_template("register.html", error=error)
+
+
+@app.route("/forgot-password", methods=["GET", "POST"])
+def forgot_password():
+    error = None
+    if request.method == "POST":
+        name = (request.form.get("username") or request.form.get("name") or "").strip().lower()
+        email = (request.form.get("email") or "").strip().lower()
+        password = request.form.get("password") or ""
+        confirm = request.form.get("confirm") or request.form.get("confirm_password") or ""
+
+        if not name or not email or not password:
+            error = "All fields are required."
+        elif password != confirm:
+            error = "Passwords do not match."
+        else:
+            conn = get_db()
+            user = conn.execute(
+                "SELECT id FROM users WHERE LOWER(name) = ? AND LOWER(email) = ? AND role = 'user'",
+                (name, email),
+            ).fetchone()
+
+            if not user:
+                error = "No user account matched that name and email."
+            else:
+                conn.execute(
+                    "UPDATE users SET password_hash = ? WHERE id = ?",
+                    (generate_password_hash(password), user["id"]),
+                )
+                conn.commit()
+                conn.close()
+                return redirect(url_for("login_user"))
+            conn.close()
+
+    return render_template("forgot_password.html", error=error)
 
 
 @app.route("/logout")
@@ -324,6 +369,100 @@ def admin_delete_user(user_id):
     conn.commit()
     conn.close()
     return redirect(url_for("admin"))
+
+
+# --- Automatic ESP32 Sensor & Load Cell Ingestion ---
+
+def process_sensor_payload(temp, door_open, weights):
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    today_str = datetime.now().strftime("%Y-%m-%d")
+
+    conn = get_db()
+
+    # 1. Save chamber temperature & door state
+    conn.execute(
+        "INSERT INTO sensor_readings (recorded_at, temperature, door_open) VALUES (?, ?, ?)",
+        (now_str, float(temp), 1 if door_open else 0),
+    )
+
+    # 2. Process 4 load cell slots only when door is closed
+    if not door_open and isinstance(weights, list):
+        for slot_idx, raw_w in enumerate(weights[:4], start=1):
+            weight = round(float(raw_w), 1)
+            active_batch = conn.execute(
+                "SELECT * FROM batches WHERE slot = ? AND status = 'active'",
+                (slot_idx,),
+            ).fetchone()
+
+            if active_batch is None and weight >= 50.0:
+                # New tray detected -> auto-register batch
+                total_batches = conn.execute("SELECT COUNT(*) FROM batches").fetchone()[0]
+                new_id = f"B-{total_batches + 1:03d}"
+
+                conn.execute(
+                    """
+                    INSERT INTO batches
+                    (id, slot, mangos, date_in, initial_weight, previous_weight, current_weight, status)
+                    VALUES (?, ?, 5, ?, ?, ?, ?, 'active')
+                    """,
+                    (new_id, slot_idx, today_str, weight, weight, weight),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO batch_logs (recorded_at, batch_id, slot, weight_last, weight_latest)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (now_str, new_id, slot_idx, weight, weight),
+                )
+
+            elif active_batch is not None and weight < 20.0:
+                # Tray removed -> close batch and free slot
+                conn.execute(
+                    "UPDATE batches SET status = 'completed', slot = NULL WHERE id = ?",
+                    (active_batch["id"],),
+                )
+
+            elif active_batch is not None and weight >= 50.0:
+                # Ongoing batch -> update weights & log if changed by >= 1g
+                last_w = active_batch["current_weight"]
+                conn.execute(
+                    "UPDATE batches SET previous_weight = ?, current_weight = ? WHERE id = ?",
+                    (last_w, weight, active_batch["id"]),
+                )
+                if abs(last_w - weight) >= 1.0:
+                    conn.execute(
+                        """
+                        INSERT INTO batch_logs (recorded_at, batch_id, slot, weight_last, weight_latest)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (now_str, active_batch["id"], slot_idx, last_w, weight),
+                    )
+
+    settings = conn.execute(
+        "SELECT cool_on, cool_off FROM settings WHERE id = 1"
+    ).fetchone()
+    conn.commit()
+    conn.close()
+
+    return {
+        "status": "ok",
+        "cool_on": settings["cool_on"] if settings else 13.0,
+        "cool_off": settings["cool_off"] if settings else 10.5,
+    }
+
+
+@app.route("/api/sensor", methods=["POST"])
+def api_sensor():
+    data = request.get_json(silent=True) or {}
+    temp = data.get("temp")
+    door_open = bool(data.get("door_open", False))
+    weights = data.get("weights", [])
+
+    if temp is None:
+        return jsonify({"status": "error", "message": "Missing temp"}), 400
+
+    result = process_sensor_payload(temp, door_open, weights)
+    return jsonify(result)
 
 
 if __name__ == "__main__":

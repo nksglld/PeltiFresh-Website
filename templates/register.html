@@ -19,6 +19,10 @@
       <h1 class="signup-title">Create Account</h1>
 
       <form class="signup-form" method="post" action="{{ url_for('register') }}">
+        {% if error %}
+          <p class="bad">{{ error }}</p>
+        {% endif %}
+
         <label class="visually-hidden" for="username">Account name</label>
         <input class="field field-lg" type="text" id="username" name="username"
                placeholder="Account name" autocomplete="username" required>
