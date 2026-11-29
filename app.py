@@ -1,121 +1,330 @@
 import csv
 import io
 from datetime import datetime
-from flask import Flask, render_template, request, Response, redirect, url_for
-
-BATCHES = [
-    {"id": "B-001", "mangos": 5, "date_in": "2026-11-20", "days": 3,
-     "previous": "1500 g", "current": "1470 g", "loss": "2.0%"},
-    {"id": "B-002", "mangos": 5, "date_in": "2026-11-22", "days": 1,
-     "previous": "1450 g", "current": "1445 g", "loss": "0.3%"},
-]
-
-USERS = [
-    {"id": 1, "name": "Juan Dela Cruz", "email": "juan@peltifresh.local", "active": True},
-    {"id": 2, "name": "Maria Santos", "email": "maria@peltifresh.local", "active": False},
-]
-
-SETTINGS = {
-    "temp_min": 10.0,
-    "temp_max": 13.0,
-    "cool_on": 13.0,
-    "cool_off": 10.5,
-    "last_saved": "--/--",
-}
+from functools import wraps
+from flask import Flask, render_template, request, Response, redirect, url_for, session
+from werkzeug.security import generate_password_hash, check_password_hash
+from database import init_db, get_db
 
 app = Flask(__name__)
+app.secret_key = "peltifresh-local-thesis-secret"
+init_db()
+
+
+def login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if "user_id" not in session:
+            return redirect(url_for("select_login"))
+        return f(*args, **kwargs)
+    return decorated
+
+
+def admin_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if session.get("role") != "admin":
+            return redirect(url_for("login_admin"))
+        return f(*args, **kwargs)
+    return decorated
+
+
+def format_batches(rows):
+    formatted = []
+    today = datetime.now().date()
+    for b in rows:
+        try:
+            date_in_obj = datetime.strptime(b["date_in"], "%Y-%m-%d").date()
+            days = max(0, (today - date_in_obj).days)
+        except ValueError:
+            days = 0
+
+        initial = b["initial_weight"] or 0
+        current = b["current_weight"] or 0
+        loss_pct = ((initial - current) / initial * 100) if initial > 0 else 0.0
+
+        formatted.append({
+            "id": b["id"],
+            "mangos": b["mangos"],
+            "date_in": b["date_in"],
+            "days": days,
+            "previous": f"{b['previous_weight']:.0f} g",
+            "current": f"{current:.0f} g",
+            "loss": f"{max(0.0, loss_pct):.1f}%",
+        })
+    return formatted
+
+
+# --- Authentication Routes ---
 
 @app.route("/")
 def select_login():
     return render_template("select_login.html")
 
+
 @app.route("/login/admin", methods=["GET", "POST"])
 def login_admin():
+    error = None
     if request.method == "POST":
-        pass  # real login check comes later
-    return render_template("login.html", role="admin")
+        identifier = (request.form.get("email") or request.form.get("username") or "").strip().lower()
+        password = request.form.get("password") or ""
+
+        conn = get_db()
+        admin_user = conn.execute(
+            "SELECT * FROM users WHERE (LOWER(email) = ? OR LOWER(name) = ?) AND role = 'admin'",
+            (identifier, identifier),
+        ).fetchone()
+        conn.close()
+
+        if not admin_user or not check_password_hash(admin_user["password_hash"], password):
+            error = "Invalid admin credentials."
+        else:
+            session.clear()
+            session["user_id"] = admin_user["id"]
+            session["user_name"] = admin_user["name"]
+            session["role"] = "admin"
+            return redirect(url_for("admin"))
+
+    return render_template("login.html", role="admin", error=error)
+
 
 @app.route("/login/user", methods=["GET", "POST"])
 def login_user():
+    error = None
     if request.method == "POST":
-        pass  # real login check comes later
-    return render_template("login.html", role="user")
+        email = (request.form.get("email") or request.form.get("username") or "").strip().lower()
+        password = request.form.get("password") or ""
+
+        conn = get_db()
+        user = conn.execute(
+            "SELECT * FROM users WHERE LOWER(email) = ? AND role = 'user'",
+            (email,),
+        ).fetchone()
+        conn.close()
+
+        if not user or not check_password_hash(user["password_hash"], password):
+            error = "Invalid email or password."
+        elif not user["active"]:
+            error = "This account is inactive. Contact the admin."
+        else:
+            session.clear()
+            session["user_id"] = user["id"]
+            session["user_name"] = user["name"]
+            session["role"] = "user"
+            return redirect(url_for("dashboard"))
+
+    return render_template("login.html", role="user", error=error)
+
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
+    error = None
     if request.method == "POST":
-        pass  # saving the account to the database comes later
-    return render_template("register.html")
+        name = (request.form.get("name") or request.form.get("username") or "").strip()
+        email = (request.form.get("email") or "").strip().lower()
+        password = request.form.get("password") or ""
+        confirm = request.form.get("confirm_password")
+
+        if not name or not email or not password:
+            error = "All fields are required."
+        elif confirm is not None and password != confirm:
+            error = "Passwords do not match."
+        else:
+            conn = get_db()
+            existing = conn.execute(
+                "SELECT id FROM users WHERE LOWER(email) = ?", (email,)
+            ).fetchone()
+
+            if existing:
+                error = "That email is already registered."
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO users (name, email, password_hash, role, active)
+                    VALUES (?, ?, ?, 'user', 1)
+                    """,
+                    (name, email, generate_password_hash(password)),
+                )
+                conn.commit()
+                conn.close()
+                return redirect(url_for("login_user"))
+            conn.close()
+
+    return render_template("register.html", error=error)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("select_login"))
+
+
+# --- User Pages ---
 
 @app.route("/dashboard")
+@login_required
 def dashboard():
+    conn = get_db()
+    settings = conn.execute("SELECT * FROM settings WHERE id = 1").fetchone()
+    latest_reading = conn.execute(
+        "SELECT * FROM sensor_readings ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    active_rows = conn.execute(
+        "SELECT slot FROM batches WHERE status = 'active' AND slot IS NOT NULL"
+    ).fetchall()
+    log_rows = conn.execute(
+        "SELECT * FROM batch_logs ORDER BY id DESC LIMIT 10"
+    ).fetchall()
+    conn.close()
+
+    temp_min = settings["temp_min"] if settings else 10.0
+    temp_max = settings["temp_max"] if settings else 13.0
+
+    if latest_reading:
+        temp = f"{latest_reading['temperature']:.1f}"
+        door_open = bool(latest_reading["door_open"])
+        last_updated = latest_reading["recorded_at"]
+        val = latest_reading["temperature"]
+        if val < temp_min:
+            temp_status = "Too Cold"
+        elif val > temp_max:
+            temp_status = "Too Warm"
+        else:
+            temp_status = "Normal"
+    else:
+        temp = "--"
+        door_open = False
+        last_updated = "--"
+        temp_status = "--"
+
+    occupied_slots = {r["slot"] for r in active_rows}
+    batch_slots = [
+        {"name": f"Batch {i}", "present": i in occupied_slots}
+        for i in range(1, 5)
+    ]
+
     return render_template(
         "dashboard.html",
-        username="User",
-        last_updated="--",
-        door_open=False,
-        temp="--", temp_min=10, temp_max=13, temp_status="--",
-        batches=[
-            {"name": "Batch 1", "present": True},
-            {"name": "Batch 2", "present": True},
-            {"name": "Batch 3", "present": False},
-            {"name": "Batch 4", "present": True},
-        ],
-        log=[],
+        username=session.get("user_name", "User"),
+        last_updated=last_updated,
+        active="dashboard",
+        door_open=door_open,
+        temp=temp,
+        temp_min=temp_min,
+        temp_max=temp_max,
+        temp_status=temp_status,
+        batches=batch_slots,
+        log=log_rows,
     )
 
-@app.route("/admin", methods=["GET", "POST"])
-def admin():
-    if request.method == "POST":
-        SETTINGS["temp_min"] = request.form.get("temp_min", SETTINGS["temp_min"])
-        SETTINGS["temp_max"] = request.form.get("temp_max", SETTINGS["temp_max"])
-        SETTINGS["cool_on"] = request.form.get("cool_on", SETTINGS["cool_on"])
-        SETTINGS["cool_off"] = request.form.get("cool_off", SETTINGS["cool_off"])
-        SETTINGS["last_saved"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-        return redirect(url_for("admin"))
-
-    return render_template("admin.html", users=USERS, settings=SETTINGS)
-
-@app.route("/admin/reset/<int:user_id>", methods=["POST"])
-def admin_reset_user(user_id):
-    # Placeholder until SQLite database is connected
-    return redirect(url_for("admin"))
-
-@app.route("/admin/delete/<int:user_id>", methods=["POST"])
-def admin_delete_user(user_id):
-    global USERS
-    USERS = [u for u in USERS if u["id"] != user_id]
-    return redirect(url_for("admin"))
 
 @app.route("/batches")
+@login_required
 def batches():
-    q = request.args.get("q", "").strip().lower()
-    rows = [b for b in BATCHES if q in b["id"].lower()]
+    q = request.args.get("q", "").strip()
+    conn = get_db()
+    if q:
+        rows = conn.execute(
+            "SELECT * FROM batches WHERE LOWER(id) LIKE ? ORDER BY date_in DESC",
+            (f"%{q.lower()}%",),
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM batches ORDER BY date_in DESC").fetchall()
+    conn.close()
+
     return render_template(
         "batches.html",
-        username="User",
+        username=session.get("user_name", "User"),
         last_updated="--",
         active="batches",
-        batch_list=rows,
+        batch_list=format_batches(rows),
         q=q,
     )
 
+
 @app.route("/batches/export")
+@login_required
 def export_csv():
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM batches ORDER BY date_in DESC").fetchall()
+    conn.close()
+
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(["Batch ID", "# of Mangos", "Date In", "Days",
                      "Previous Weight", "Current Weight", "Loss %"])
-    for b in BATCHES:
+    for b in format_batches(rows):
         writer.writerow([b["id"], b["mangos"], b["date_in"], b["days"],
                          b["previous"], b["current"], b["loss"]])
+
     return Response(
         out.getvalue(),
         mimetype="text/csv",
         headers={"Content-Disposition": "attachment; filename=batches.csv"},
     )
 
+
+# --- Admin Pages ---
+
+@app.route("/admin", methods=["GET", "POST"])
+@admin_required
+def admin():
+    conn = get_db()
+    if request.method == "POST":
+        temp_min = float(request.form.get("temp_min", 10.0))
+        temp_max = float(request.form.get("temp_max", 13.0))
+        cool_on = float(request.form.get("cool_on", 13.0))
+        cool_off = float(request.form.get("cool_off", 10.5))
+        last_saved = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+        conn.execute(
+            """
+            UPDATE settings
+            SET temp_min = ?, temp_max = ?, cool_on = ?, cool_off = ?, last_saved = ?
+            WHERE id = 1
+            """,
+            (temp_min, temp_max, cool_on, cool_off, last_saved),
+        )
+        conn.commit()
+        conn.close()
+        return redirect(url_for("admin"))
+
+    users = conn.execute(
+        "SELECT id, name, email, active FROM users WHERE role = 'user' ORDER BY id ASC"
+    ).fetchall()
+    settings = conn.execute("SELECT * FROM settings WHERE id = 1").fetchone()
+    conn.close()
+
+    return render_template(
+        "admin.html",
+        username=session.get("user_name", "Admin"),
+        users=users,
+        settings=settings,
+    )
+
+
+@app.route("/admin/reset/<int:user_id>", methods=["POST"])
+@admin_required
+def admin_reset_user(user_id):
+    conn = get_db()
+    conn.execute(
+        "UPDATE users SET password_hash = ? WHERE id = ? AND role = 'user'",
+        (generate_password_hash("peltifresh123"), user_id),
+    )
+    conn.commit()
+    conn.close()
+    return redirect(url_for("admin"))
+
+
+@app.route("/admin/delete/<int:user_id>", methods=["POST"])
+@admin_required
+def admin_delete_user(user_id):
+    conn = get_db()
+    conn.execute("DELETE FROM users WHERE id = ? AND role = 'user'", (user_id,))
+    conn.commit()
+    conn.close()
+    return redirect(url_for("admin"))
+
+
 if __name__ == "__main__":
     app.run(debug=True)
-
-
